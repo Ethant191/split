@@ -17,13 +17,13 @@ function loadCore() {
   const html = fs.readFileSync(HTML, 'utf8');
   const m = html.match(/\/\* ==== PARSE-CORE-START ==== \*\/([\s\S]*?)\/\* ==== PARSE-CORE-END ==== \*\//);
   if (!m) throw new Error('在 index.html 里找不到 PARSE-CORE 标记，测试无法抽取解析核心');
-  const src = m[1] + '\nreturn { stripBom, parseLine, parseAccountLine, parseMailboxCredentialLine, splitAccounts, SEP };';
+  const src = m[1] + '\nreturn { stripBom, parseLine, parseAccountLine, parseMailboxCredentialLine, parseAccountMailboxLine, splitAccounts, SEP };';
   // eslint-disable-next-line no-new-func
   return new Function('module', 'exports', src)({ exports: {} }, {});
 }
 
 const core = loadCore();
-const { parseLine, parseAccountLine, parseMailboxCredentialLine, splitAccounts } = core;
+const { parseLine, parseAccountLine, parseMailboxCredentialLine, parseAccountMailboxLine, splitAccounts } = core;
 
 /* ---------- 极简断言 ---------- */
 let pass = 0;
@@ -232,6 +232,65 @@ const line = (email, pw, totp, at) =>
   const r = parseLine(`测试@outlook.com----Pw1a2b3c4d5e----${TOTP}----${AT}`);
   eq(r.status, 'ok', '非 ASCII 邮箱：应能解析');
   eq(r.email, '测试@outlook.com', '非 ASCII 邮箱：内容正确');
+}
+
+/* ---------- 16. 账密2FA + 微软邮箱凭证（6 段合并格式） ---------- */
+{
+  const UUID = '9e5f94bc-e8a4-4e73-b8be-63364c29d753';
+  const RT = 'M.C512_BAY.0.U.-synthetic-refresh-token----tail';
+  const raw6 = `store001@outlook.com----OpenAiPw12----${TOTP}----MailPw99----${UUID}----${RT}`;
+  const r = parseAccountMailboxLine(raw6);
+  eq(r.status, 'ok', '6段合并：状态应为 ok');
+  eq(r.email, 'store001@outlook.com', '6段合并：邮箱');
+  eq(r.password, 'OpenAiPw12', '6段合并：OpenAI 密码');
+  eq(r.totp, TOTP, '6段合并：2FA');
+  eq(r.mailPassword, 'MailPw99', '6段合并：邮箱密码');
+  eq(r.clientId, UUID, '6段合并：client_id');
+  eq(r.refreshToken, RT, '6段合并：含 ---- 的 RT 必须完整保留');
+  eq(r.account, `store001@outlook.com----OpenAiPw12----${TOTP}`, '6段合并：账密2FA 输出');
+  eq(r.credential, `store001@outlook.com----MailPw99----${UUID}----${RT}`, '6段合并：邮箱凭证自动补回邮箱开头');
+  eq(parseLine(raw6, 'account_mailbox').credential, r.credential, '统一入口：account_mailbox 模式应走 6 段解析');
+
+  // 密码尾带连字符粘连场景
+  const hyphenRaw = `store002@hotmail.com----OpenAiPw------${TOTP}----MailPw------${UUID}----${RT}`;
+  const hr = parseAccountMailboxLine(hyphenRaw);
+  eq(hr.status, 'ok', '6段合并+密码尾带 - ：状态应为 ok');
+  eq(hr.password, 'OpenAiPw--', '6段合并+密码尾带 - ：OpenAI 密码保留尾部连字符');
+  eq(hr.mailPassword, 'MailPw--', '6段合并+密码尾带 - ：邮箱密码保留尾部连字符');
+  eq(hr.totp, TOTP, '6段合并+密码尾带 - ：2FA 不被污染');
+  eq(hr.clientId, UUID, '6段合并+密码尾带 - ：client_id 不被污染');
+
+  // 三种模式互相选错检测
+  const wrongA = parseAccountLine(raw6);
+  eq(wrongA.status, 'bad', '6段合并误选账号模式：必须拒绝');
+  eq(wrongA.expectedFormat, 'account_mailbox', '6段合并误选账号模式：标记正确模式');
+  const wrongM = parseMailboxCredentialLine(raw6);
+  eq(wrongM.status, 'bad', '6段合并误选邮箱凭证模式：必须拒绝');
+  eq(wrongM.expectedFormat, 'account_mailbox', '6段合并误选邮箱凭证模式：标记正确模式');
+  const wrongAccIn6 = parseAccountMailboxLine(`demo001@outlook.com----Ab3xK9mQ2pLw----${TOTP}----${AT}`);
+  eq(wrongAccIn6.expectedFormat, 'account', '账密+AT 误选 6 段模式：提示切换回 account');
+  const wrongMailIn6 = parseAccountMailboxLine(`mail001@outlook.com----MailboxPass----${UUID}----refresh----${AT}`);
+  eq(wrongMailIn6.expectedFormat, 'mailbox', '邮箱凭证+AT 误选 6 段模式：提示切换回 mailbox');
+
+  // 缺段/非法 UUID/非法 2FA 拒绝
+  eq(parseAccountMailboxLine(`store001@outlook.com----OpenAiPw12----${TOTP}----MailPw99----not-a-uuid----${RT}`).status, 'bad', '6段合并：非 UUID 必须报错');
+  eq(parseAccountMailboxLine(`store001@outlook.com----OpenAiPw12----not-totp----MailPw99----${UUID}----${RT}`).status, 'bad', '6段合并：非 2FA 必须报错');
+  eq(parseAccountMailboxLine(`store001@outlook.com----OpenAiPw12----${TOTP}----MailPw99----${UUID}----`).status, 'bad', '6段合并：空 RT 必须报错');
+
+  // 整段拆分验证两个输出文件
+  const batch = splitAccounts([raw6, '# 注释', '坏行', hyphenRaw].join('\n'), 'account_mailbox');
+  eq(batch.format, 'account_mailbox', '6段整段：标记格式');
+  eq(batch.okCount, 2, '6段整段：成功 2 条');
+  eq(batch.skipCount, 1, '6段整段：跳过 1 条注释');
+  eq(batch.badCount, 1, '6段整段：失败 1 条');
+  eq(batch.fileA.split('\r\n').filter(Boolean), [
+    `store001@outlook.com----OpenAiPw12----${TOTP}`,
+    `store002@hotmail.com----OpenAiPw------${TOTP}`
+  ], '6段整段：文件 1 应输出账密2FA');
+  eq(batch.fileB.split('\r\n').filter(Boolean), [
+    `store001@outlook.com----MailPw99----${UUID}----${RT}`,
+    `store002@hotmail.com----MailPw------${UUID}----${RT}`
+  ], '6段整段：文件 2 应输出自动补回邮箱的完整邮箱凭证');
 }
 
 /* ---------- 输出 ---------- */

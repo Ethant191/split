@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>账号解析器</title>
-<meta name="description" content="本地解析工作台导出的「账号 + AT」或「邮箱凭证 + AT」文本。全部在浏览器本地完成，不上传任何数据。">
+<meta name="description" content="本地解析工作台导出的「账号 + AT」、「邮箱凭证 + AT」或「账密2FA + 微软邮箱凭证」文本。全部在浏览器本地完成，不上传任何数据。">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>✂️</text></svg>">
 <style>
 :root{
@@ -87,6 +87,7 @@ button.wide{width:100%;padding:11px 14px;font-size:.95rem}
 .format-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0 0 14px}
 .format-option{display:flex;align-items:flex-start;gap:9px;border:1px solid var(--line);border-radius:var(--radius);padding:11px 12px;cursor:pointer;color:var(--text)}
 .format-option:has(input:checked){border-color:var(--accent);background:color-mix(in srgb,var(--accent) 6%,transparent)}
+.format-option-wide{grid-column:1 / -1}
 .format-option input{margin:4px 0 0;flex:none}
 .format-option > span{display:block;font-family:var(--font-ui);font-size:.96rem;line-height:1.45;font-weight:700;overflow-wrap:anywhere}
 .metrics{display:flex;align-items:center;gap:22px;padding:0 0 14px;margin-bottom:14px;border-bottom:1px solid var(--line-soft)}
@@ -152,6 +153,10 @@ summary:hover{color:var(--text)}
         <input type="radio" name="format" value="mailbox">
         <span>完整邮箱凭证----AT</span>
       </label>
+      <label class="format-option format-option-wide">
+        <input type="radio" name="format" value="account_mailbox">
+        <span>邮箱----密码----2FA密钥----邮箱密码----client_id----RT</span>
+      </label>
     </div>
     <p class="hint" id="formatHint">账号模式会输出「邮箱----密码----2FA密钥」与 AT 两个文件。</p>
     <div class="input-box" id="inputBox">
@@ -206,7 +211,7 @@ summary:hover{color:var(--text)}
         <div class="dl-top">
           <div>
             <div class="dl-title">文件 2</div>
-            <div class="dl-body">AT（访问令牌）</div>
+            <div class="dl-body" id="fileBFormat">AT（访问令牌）</div>
           </div>
           <div class="dl-count" id="c2">0 条</div>
         </div>
@@ -301,6 +306,68 @@ function looksLikeAccountCredential(value) {
     || (parts.length === 3 && hasEmail(parts[0]) && Boolean(String(parts[1] || '').trim()) && isTotpSecret(parts[2]));
 }
 
+/* 工作台微软储存合并导出（6 段）：
+ * 邮箱----OpenAI密码----2FA密钥----邮箱密码----client_id(UUID)----refresh_token。
+ * 以 2FA 密钥（Base32）和 UUID client_id 作为双锚点；同时兼容密码尾部带连字符粘连的情况。 */
+function splitAccountMailboxParts(raw) {
+  var parts = String(raw || '').split(SEP);
+  if (parts.length < 6) return null;
+  var uuidIdx = -1, clientId = '', mailPwExtraHyphens = '';
+  for (var k = parts.length - 2; k >= 4; k--) {
+    var seg = String(parts[k] || '').trim();
+    if (isUuid(seg)) {
+      uuidIdx = k;
+      clientId = seg;
+      break;
+    }
+    var mUuid = seg.match(/^(-+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+    if (mUuid) {
+      uuidIdx = k;
+      mailPwExtraHyphens = mUuid[1];
+      clientId = mUuid[2];
+      break;
+    }
+  }
+  if (uuidIdx < 4) return null;
+  var refreshToken = parts.slice(uuidIdx + 1).join(SEP).trim();
+  if (!refreshToken) return null;
+
+  var totpIdx = -1, totp = '', pwExtraHyphens = '';
+  for (var j = uuidIdx - 2; j >= 2; j--) {
+    var tseg = String(parts[j] || '').trim();
+    if (isTotpSecret(tseg)) {
+      totpIdx = j;
+      totp = tseg;
+      break;
+    }
+    var mTotp = tseg.match(/^(-+)([A-Z2-7]{16,64})$/);
+    if (mTotp) {
+      totpIdx = j;
+      pwExtraHyphens = mTotp[1];
+      totp = mTotp[2];
+      break;
+    }
+  }
+  if (totpIdx < 2) return null;
+
+  var email = String(parts[0] || '').trim();
+  var password = parts.slice(1, totpIdx).join(SEP) + pwExtraHyphens;
+  var mailPassword = parts.slice(totpIdx + 1, uuidIdx).join(SEP) + mailPwExtraHyphens;
+  if (!email || !hasEmail(email) || !password || !totp || !mailPassword) return null;
+  return {
+    email: email,
+    password: password,
+    totp: totp,
+    mailPassword: mailPassword,
+    clientId: clientId,
+    refreshToken: refreshToken
+  };
+}
+
+function looksLikeAccountMailboxCredential(value) {
+  return Boolean(splitAccountMailboxParts(value));
+}
+
 /**
  * 解析单行账号：邮箱----密码----2FA----AT
  * 策略：从右往左剥离（AT → 2FA → 邮箱/密码），
@@ -315,7 +382,12 @@ function parseAccountLine(raw) {
      宁可让用户看到「第 N 行有问题」，也不能悄悄丢数据。 */
 
   var tail = splitAtTail(s);
-  if (tail.reason) return { status: 'bad', reason: tail.reason };
+  if (tail.reason) {
+    if (looksLikeAccountMailboxCredential(s)) {
+      return { status: 'bad', reason: '检测到账密2FA+微软邮箱凭证，请选择「邮箱----密码----2FA密钥----邮箱密码----client_id----RT」格式', expectedFormat: 'account_mailbox' };
+    }
+    return { status: 'bad', reason: tail.reason };
+  }
   var at = tail.at, rest = tail.before, m;
 
   if (looksLikeWorkbenchMailboxCredential(rest)) {
@@ -354,7 +426,12 @@ function parseMailboxCredentialLine(raw) {
   if (s.charAt(0) === '#' || s.charAt(0) === '/') return { status: 'skip', reason: '注释行' };
 
   var tail = splitAtTail(s);
-  if (tail.reason) return { status: 'bad', reason: tail.reason };
+  if (tail.reason) {
+    if (looksLikeAccountMailboxCredential(s)) {
+      return { status: 'bad', reason: '检测到账密2FA+微软邮箱凭证，请选择「邮箱----密码----2FA密钥----邮箱密码----client_id----RT」格式', expectedFormat: 'account_mailbox' };
+    }
+    return { status: 'bad', reason: tail.reason };
+  }
   var credential = tail.before;
   if (looksLikeAccountCredential(credential)) {
     return { status: 'bad', reason: '检测到账密格式，请选择「邮箱----密码----2FA密钥----AT」格式', expectedFormat: 'account' };
@@ -369,18 +446,63 @@ function parseMailboxCredentialLine(raw) {
   return { status: 'ok', email: email, credential: credential, at: tail.at };
 }
 
+/**
+ * 解析工作台微软储存 6 段合并格式：
+ * 邮箱----OpenAI密码----2FA密钥----邮箱密码----client_id(UUID)----refresh_token
+ * 输出：
+ *   account    = 邮箱----OpenAI密码----2FA密钥
+ *   credential = 邮箱----邮箱密码----client_id----refresh_token（自动补回邮箱前缀）
+ */
+function parseAccountMailboxLine(raw) {
+  var s = String(raw).trim();
+  if (!s) return { status: 'skip', reason: '空行' };
+  if (s.charAt(0) === '#' || s.charAt(0) === '/') return { status: 'skip', reason: '注释行' };
+
+  var tail = splitAtTail(s);
+  if (!tail.reason) {
+    if (looksLikeWorkbenchMailboxCredential(tail.before)) {
+      return { status: 'bad', reason: '检测到完整邮箱凭证----AT，请选择「完整邮箱凭证----AT」格式', expectedFormat: 'mailbox' };
+    }
+    if (looksLikeAccountCredential(tail.before)) {
+      return { status: 'bad', reason: '检测到账密----AT 格式，请选择「邮箱----密码----2FA密钥----AT」格式', expectedFormat: 'account' };
+    }
+    return { status: 'bad', reason: '该模式不含 AT，请确认输入为 6 段「邮箱----密码----2FA密钥----邮箱密码----client_id----RT」格式' };
+  }
+
+  var parsed = splitAccountMailboxParts(s);
+  if (!parsed) {
+    var parts = s.split(SEP);
+    if (parts.length < 6) return { status: 'bad', reason: '应为 6 段「邮箱----密码----2FA密钥----邮箱密码----client_id----RT」格式' };
+    if (!hasEmail(parts[0])) return { status: 'bad', reason: '邮箱格式不对（缺少 @）' };
+    return { status: 'bad', reason: '未识别到有效的 2FA 密钥或微软邮箱 client_id（UUID）' };
+  }
+  return {
+    status: 'ok',
+    email: parsed.email,
+    password: parsed.password,
+    totp: parsed.totp,
+    mailPassword: parsed.mailPassword,
+    clientId: parsed.clientId,
+    refreshToken: parsed.refreshToken,
+    account: parsed.email + SEP + parsed.password + SEP + parsed.totp,
+    credential: parsed.email + SEP + parsed.mailPassword + SEP + parsed.clientId + SEP + parsed.refreshToken
+  };
+}
+
 /** 向后兼容的统一入口；缺省仍按原账号格式解析。 */
 function parseLine(raw, format) {
-  return format === 'mailbox' ? parseMailboxCredentialLine(raw) : parseAccountLine(raw);
+  if (format === 'mailbox') return parseMailboxCredentialLine(raw);
+  if (format === 'account_mailbox') return parseAccountMailboxLine(raw);
+  return parseAccountLine(raw);
 }
 
 /**
  * 解析整段文本。
  * @param {string} text
- * @param {'account'|'mailbox'} format 输入格式；缺省为账号格式
+ * @param {'account'|'mailbox'|'account_mailbox'} format 输入格式；缺省为账号格式
  */
 function splitAccounts(text, format) {
-  var mode = format === 'mailbox' ? 'mailbox' : 'account';
+  var mode = format === 'mailbox' ? 'mailbox' : (format === 'account_mailbox' ? 'account_mailbox' : 'account');
   var lines = stripBom(String(text)).split(/\r\n|\r|\n/);
   while (lines.length > 1 && !lines[lines.length - 1].trim()) lines.pop();
   var rows = [], okCount = 0, skipCount = 0, badCount = 0;
@@ -393,11 +515,16 @@ function splitAccounts(text, format) {
 
     if (r.status === 'ok') {
       okCount++;
-      var a = mode === 'mailbox'
-        ? r.credential
-        : r.email + SEP + r.password + (r.totp ? SEP + r.totp : '');
-      outA.push(a);
-      outB.push(r.at);
+      if (mode === 'account_mailbox') {
+        outA.push(r.account);
+        outB.push(r.credential);
+      } else {
+        var a = mode === 'mailbox'
+          ? r.credential
+          : r.email + SEP + r.password + (r.totp ? SEP + r.totp : '');
+        outA.push(a);
+        outB.push(r.at);
+      }
     } else if (r.status === 'skip') {
       skipCount++;
     } else {
@@ -436,22 +563,38 @@ function splitAccounts(text, format) {
 
   var formatMeta = {
     account: {
+      label: '邮箱----密码----2FA密钥----AT',
       placeholder: '每行一条：邮箱----密码----2FA密钥----AT',
       hint: '账号模式会输出「邮箱----密码----2FA密钥」与 AT 两个文件。',
       fileAFormat: '邮箱----密码----2FA密钥',
-      fileAContent: '邮箱-密码-2FA'
+      fileAContent: '邮箱-密码-2FA',
+      fileBFormat: 'AT（访问令牌）',
+      fileBContent: 'AT'
     },
     mailbox: {
+      label: '完整邮箱凭证----AT',
       placeholder: '每行一条：完整邮箱凭证----AT',
       hint: '邮箱凭证模式会输出「完整邮箱凭证」与 AT 两个文件。',
       fileAFormat: '完整邮箱凭证',
-      fileAContent: '邮箱凭证'
+      fileAContent: '邮箱凭证',
+      fileBFormat: 'AT（访问令牌）',
+      fileBContent: 'AT'
+    },
+    account_mailbox: {
+      label: '邮箱----密码----2FA密钥----邮箱密码----client_id----RT',
+      placeholder: '每行一条：邮箱----密码----2FA密钥----邮箱密码----client_id----RT',
+      hint: '合并模式会输出「邮箱----密码----2FA密钥」与「完整微软邮箱凭证（自动补回邮箱开头）」两个文件。',
+      fileAFormat: '邮箱----密码----2FA密钥',
+      fileAContent: '邮箱-密码-2FA',
+      fileBFormat: '完整邮箱凭证（邮箱----邮箱密码----client_id----RT）',
+      fileBContent: '邮箱凭证'
     }
   };
 
   function selectedFormat() {
     var checked = document.querySelector('input[name="format"]:checked');
-    return checked && checked.value === 'mailbox' ? 'mailbox' : 'account';
+    if (checked && formatMeta[checked.value]) return checked.value;
+    return 'account';
   }
 
   function updateFormatUi() {
@@ -460,6 +603,8 @@ function splitAccounts(text, format) {
     $('formatHint').textContent = meta.hint;
     $('fileAFormat').textContent = meta.fileAFormat;
     $('dl1').textContent = '下载 ' + meta.fileAContent + '.txt';
+    $('fileBFormat').textContent = meta.fileBFormat;
+    $('dl2').textContent = '下载 ' + meta.fileBContent + '.txt';
     $('formatAlert').hidden = true;
     $('resultCard').hidden = true;
     last = null;
@@ -517,9 +662,8 @@ function splitAccounts(text, format) {
     if (mismatch) {
       last = null;
       $('resultCard').hidden = true;
-      var wanted = mismatch.expectedFormat === 'mailbox'
-        ? '完整邮箱凭证----AT'
-        : '邮箱----密码----2FA密钥----AT';
+      var wanted = (formatMeta[mismatch.expectedFormat] && formatMeta[mismatch.expectedFormat].label)
+        || '邮箱----密码----2FA密钥----AT';
       $('formatAlertTitle').textContent = '格式选择错误';
       $('formatAlertText').textContent = '检测到输入内容应使用「' + wanted + '」格式。请重新选择该解析方式后，再点击“开始解析”。';
       $('formatAlert').hidden = false;
@@ -530,7 +674,7 @@ function splitAccounts(text, format) {
       last = null;
       $('resultCard').hidden = true;
       $('formatAlertTitle').textContent = '无法解析输入内容';
-      $('formatAlertText').textContent = '未识别到任何支持的格式。请确认每条数据为「邮箱----密码----2FA密钥----AT」或「完整邮箱凭证----AT」后，再点击“开始解析”。';
+      $('formatAlertText').textContent = '未识别到任何支持的格式。请确认每条数据为「邮箱----密码----2FA密钥----AT」、「完整邮箱凭证----AT」或「邮箱----密码----2FA密钥----邮箱密码----client_id----RT」后，再点击“开始解析”。';
       $('formatAlert').hidden = false;
       $('formatAlert').scrollIntoView({ behavior: 'smooth', block: 'center' });
       return;
@@ -600,7 +744,7 @@ function splitAccounts(text, format) {
     if (ready()) download(resultFileName(formatMeta[last.format].fileAContent, last.countA), last.fileA);
   });
   $('dl2').addEventListener('click', function () {
-    if (ready()) download(resultFileName('AT', last.countB), last.fileB);
+    if (ready()) download(resultFileName(formatMeta[last.format].fileBContent, last.countB), last.fileB);
   });
   $('dlBad').addEventListener('click', function () {
     if (last && last.badCount) download(resultFileName('解析失败原始行', last.badCount), last.fileBad);
